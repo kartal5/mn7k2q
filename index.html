@@ -380,6 +380,20 @@ dialog::backdrop { background: rgba(4, 5, 12, .72); }
 .set .fine { font-size: 12.5px; }
 .set .fine a { color: var(--moon); text-decoration: underline; text-underline-offset: 2px; }
 
+/* library sync */
+.lib-report { display: grid; gap: 8px; padding: 12px 14px; border-radius: 10px; background: rgba(233, 236, 248, .05); box-shadow: inset 0 0 0 1px var(--line); }
+.set .lib-report .lib-sum { color: var(--moon); }
+.lib-report dl { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; font-size: 14px; line-height: 1.45; }
+.lib-report dt { color: var(--fog); font-weight: 600; }
+.lib-report dd { margin: 0; color: var(--moon); }
+@media (max-width: 520px) { .lib-report dl { grid-template-columns: minmax(0, 1fr); gap: 1px; } .lib-report dd { margin-bottom: 7px; } }
+.lib-alt { border-top: 1px solid var(--line); padding-top: 8px; }
+.lib-alt summary { cursor: pointer; font-weight: 600; color: var(--moon); font-size: 15px; padding: 6px 0; }
+.lib-alt[open] { display: grid; gap: 10px; }
+.lib-alt textarea { width: 100%; min-height: 96px; resize: vertical; border-radius: 8px; border: 1px solid rgba(233, 236, 248, .25); background: rgba(6, 7, 16, .35); padding: 10px 12px; font: 13px/1.4 var(--ui); color: var(--moon); }
+.lib-alt textarea:focus { outline: 2px solid var(--lamp); outline-offset: 1px; }
+.d-blurb.note { color: var(--fog); font-size: 15px; }
+
 /* poster picker */
 .ap { display: grid; gap: 14px; }
 .ap .seg { justify-self: start; }
@@ -453,9 +467,9 @@ dialog::backdrop { background: rgba(4, 5, 12, .72); }
 /* ============================================================
    Data
    ============================================================ */
-const DATA = JSON.parse(document.getElementById('catalog').textContent);
-const TITLES = DATA.titles;
-const SKIPPED = DATA.skipped || [];
+const CATALOG_TEXT = document.getElementById('catalog').textContent;
+const TITLES = [];          // the catalog as shown: built-in list, then the synced library applied on top
+let SKIPPED = [];
 const LINK_HOST = 'https://myfiles.debrid.it/';
 const TMDB_API = 'https://api.themoviedb.org/3';
 const TMDB_IMG = 'https://image.tmdb.org/t/p/';
@@ -524,6 +538,8 @@ const S = {
   remember: store.get('remember', true),
   base: store.get('base', null),
   tmdb: store.get('tmdb', null),
+  libsrc: store.get('libsrc', null),
+  autosync: store.get('autosync', true),
   imgBase: okImgBase(store.get('imgbase', '')) ? store.get('imgbase', '') : TMDB_IMG,
   tab: 'home',
   heroId: null,
@@ -534,7 +550,196 @@ function persist() {
   store.set('prog', S.prog); store.set('player', S.player); store.set('remember', S.remember);
   if (S.remember && S.base) store.set('base', S.base); else store.del('base');
   if (S.remember && S.tmdb) store.set('tmdb', S.tmdb); else store.del('tmdb');
+  if (S.remember && S.libsrc) store.set('libsrc', S.libsrc); else store.del('libsrc');
+  store.set('autosync', S.autosync);
 }
+
+/* ============================================================
+   Library: read a live "Index of" listing and fold it into the built-in catalog.
+   Only file names, sizes and dates are kept; links and page text (which carry the key) are dropped.
+   ============================================================ */
+const VIDEO_RE = /\.(mkv|mp4|m4v|avi|mov|ts|webm|wmv)$/i;
+const ALIAS = new Map([['wepns', 'weapons'], ['hsofcrds', 'house of cards']]);
+const STOP_RE = /^(2160p|1080p|1080i|720p|810p|800p|576p|480p|4k|uhd|web|web-?dl|webrip|bluray|blu-ray|brrip|bdrip|hdrip|hdtv|dvdrip|remux|hdr|hdr10|dovi|dv|x264|x265|h\.?264|h\.?265|hevc|avc|ddp?\d?|dts|aac\d?|ac3|eac3|atmos|dual|multi|tr-en|tr-eng|repack|proper|extended|imax|internal|m1080p|hybrid|10bit|amzn|nf|dsnp|max|hmax|atvp|it|pcok|hulu|pmtp)$/i;
+const YEAR_RE = /^(19[2-9]\d|20[0-3]\d)$/;
+const SE_TOKEN = /^S\d{1,2}([EB]\d{1,3}(-?E\d{1,3})?)?$/i;
+const MONTHS = new Map('jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').map((m, i) => [m, i + 1]));
+const pad2 = n => String(n).padStart(2, '0');
+
+// the same rules the build used, so a new file lands in the same title as its siblings
+function parseName(file) {
+  const base = file.replace(/\.(mkv|mp4|avi|rar|m4v|ts|mov|webm|wmv)$/i, '');
+  const toks = base.split(/[.\s_]+/).filter(Boolean);
+  const p = { season: null, episode: null, pack: false };
+  const m = /(?:^|[.\s_-])S(\d{1,2})[.\s]?[EB](\d{1,3})(?:-?E(\d{1,3}))?(?=[.\s_-]|$)/i.exec(base);
+  if (m) { p.season = +m[1]; p.episode = +m[2]; }
+  else { const m2 = /(?:^|[.\s_-])S(\d{1,2})(?=[.\s_-]|$)/i.exec(base); if (m2) { p.season = +m2[1]; p.pack = true; } }
+  const tt = []; let year = 0;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (SE_TOKEN.test(t)) break;
+    if (YEAR_RE.test(t) && i > 0) { if (YEAR_RE.test(toks[i + 1] || '')) { tt.push(t); continue; } year = +t; break; }
+    if (STOP_RE.test(t) || /^\d{3,4}p$/i.test(t)) break;
+    tt.push(t);
+  }
+  p.raw = tt.join(' ').replace(/\s+/g, ' ').trim();
+  const low0 = p.raw.toLowerCase();
+  p.key = ALIAS.get(low0) || low0;
+  if (!year) { const ym = /[.\s](19[2-9]\d|20[0-3]\d)[.\s]/.exec(base); if (ym) year = +ym[1]; }
+  p.year = year;
+  const low = base.toLowerCase();
+  const r = /(2160p|1080p|1080i|720p|810p|800p|576p|480p)/i.exec(base);
+  p.res = r ? (r[1].toLowerCase() === '810p' ? '1080p' : r[1].toLowerCase()) : '';
+  p.hdr = (low.includes('dovi') || low.includes('.dv.')) ? 'DoVi' : low.includes('hdr') ? 'HDR' : '';
+  p.atmos = low.includes('atmos') ? 1 : 0;
+  p.dual = /dual|multi|tr-en|tr-eng|tr-fr/.test(low) ? 1 : 0;
+  p.codec = /h\.?265|x265|hevc/.test(low) ? 'H.265' : /h\.?264|x264|avc/.test(low) ? 'H.264' : '';
+  const lm = /\b(TR-EN-DE|TR-ENG|TR-EN|TR-FR)\b/i.exec(file);
+  p.langs = lm ? lm[1].toUpperCase().replace('ENG', 'EN') : /\bMULTI\b/i.test(file) ? 'MULTI' : '';
+  return p;
+}
+function parseStamp(s) {
+  let m = /(\d{1,2})-([A-Za-z]{3})-(\d{4})\s+(\d{1,2}):(\d{2})/.exec(s);
+  if (m && MONTHS.has(m[2].toLowerCase())) return +(m[3] + pad2(MONTHS.get(m[2].toLowerCase())) + pad2(m[1]) + pad2(m[4]) + m[5]);
+  m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})/.exec(s);
+  return m ? +(m[1] + m[2] + m[3] + pad2(m[4]) + m[5]) : 0;
+}
+function parseSizeMB(s) {
+  const m = /(\d+(?:\.\d+)?)\s*([KMGT])?(?:i?B)?\s*$/i.exec(String(s).trim());
+  if (!m) return 0;
+  const u = (m[2] || '').toUpperCase();
+  return Math.round(parseFloat(m[1]) * (u ? Math.pow(1024, 'KMGT'.indexOf(u) + 1) : 1) / 1e6);
+}
+function nameFromHref(href) {
+  const path = String(href).split(/[?#]/)[0];
+  if (!path || path.endsWith('/')) return '';
+  let seg = path.slice(path.lastIndexOf('/') + 1);
+  try { seg = decodeURIComponent(seg); } catch (e) { /* keep it as written */ }
+  return seg.normalize('NFC');
+}
+// the text that follows a link on its line (nginx) or in its table row (Apache): the date and size
+function trailingText(a) {
+  const tr = a.closest('tr');
+  if (tr) return tr.textContent.replace(a.textContent, ' ');
+  let out = ''; let n = a.nextSibling;
+  while (n && out.length < 300) {
+    if (n.nodeType === 1 && (n.tagName === 'A' || n.tagName === 'BR')) break;
+    out += n.textContent; if (out.includes('\n')) break;
+    n = n.nextSibling;
+  }
+  return out.split('\n')[0];
+}
+// accepts the page's HTML, nginx's JSON listing, or text copied from the page
+function parseListing(text) {
+  const files = new Map(); const other = new Set();
+  const add = (name, rest) => {
+    if (!name || name.length > 400 || name.includes('/')) return;
+    if (!VIDEO_RE.test(name)) { if (/\.[a-z0-9]{2,4}$/i.test(name)) other.add(name); return; }
+    if (!files.has(name)) files.set(name, [name, parseSizeMB(rest || ''), parseStamp(rest || '')]);
+  };
+  const src = String(text || '').slice(0, 8e6); const t = src.trim();
+  if (t[0] === '[') {
+    try {
+      const arr = JSON.parse(t);
+      if (Array.isArray(arr)) {
+        for (const x of arr) {
+          if (!x || typeof x.name !== 'string' || x.type === 'directory') continue;
+          const d = new Date(x.mtime); const st = isNaN(d) ? 0 : +(d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate()) + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()));
+          if (VIDEO_RE.test(x.name)) { if (!files.has(x.name)) files.set(x.name.normalize('NFC'), [x.name.normalize('NFC'), Math.round((+x.size || 0) / 1e6), st]); }
+          else other.add(x.name);
+        }
+        return { files: [...files.values()], other: [...other] };
+      }
+    } catch (e) { /* not JSON after all */ }
+  }
+  if (/<a\s[^>]*href/i.test(t)) {
+    const doc = new DOMParser().parseFromString(src, 'text/html');
+    doc.querySelectorAll('a[href]').forEach(a => {
+      const h = a.getAttribute('href') || '';
+      if (/^(\?|#|mailto:|javascript:)/i.test(h)) return;
+      add(nameFromHref(h), trailingText(a));
+    });
+  } else {
+    for (const line of t.split(/\r?\n/)) {
+      const m = /^\s*(.+?\.(?:mkv|mp4|m4v|avi|mov|ts|webm|wmv))(?=\s|$)(.*)$/i.exec(line);
+      if (m) add(m[1].trim().normalize('NFC'), m[2]);
+      else { const o = /^\s*(\S+\.(?:rar|zip|7z|srt|nfo|sub|idx|txt|jpg|png))(?=\s|$)/i.exec(line); if (o) other.add(o[1]); }
+    }
+  }
+  return { files: [...files.values()], other: [...other] };
+}
+function slugify(s) {
+  return String(s).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'title';
+}
+const metaKey = (kind, key) => `k:${kind}|${key}`;
+function versionOf(f, p) { return [f[0], f[1], p.res, p.hdr, p.atmos, p.dual, p.langs, f[2] || 0, p.codec]; }
+function attachFile(t, p, f) {
+  const v = versionOf(f, p);
+  if (t.k === 's') {
+    if (p.season == null || p.episode == null) return false;
+    let s = t.S.find(x => x.n === p.season); if (!s) { s = { n: p.season, E: [] }; t.S.push(s); t.S.sort((a, b) => a.n - b.n); }
+    let e = s.E.find(x => x.e === p.episode); if (!e) { e = { e: p.episode, v: [] }; s.E.push(e); s.E.sort((a, b) => a.e - b.e); }
+    if (!e.v.some(x => x[0] === v[0] || x[1] === v[1])) { e.v.push(v); e.v.sort((a, b) => b[1] - a[1]); } // same size: the same file under another name
+  } else if (!t.V.some(x => x[0] === v[0] || x[1] === v[1])) { t.V.push(v); t.V.sort((a, b) => b[1] - a[1]); }
+  return true;
+}
+// the built-in catalog, trimmed to the files that still exist, plus anything new
+function applyLibrary(baseTitles, lib) {
+  const live = new Map(lib.files.map(f => [f[0], f]));
+  const used = new Set();
+  const keep = list => {
+    const out = [];
+    for (const v of list) {
+      const f = live.get(String(v[0]).normalize('NFC'));
+      if (!f || out.some(x => x[0] === v[0])) continue;
+      used.add(f[0]); out.push(Object.assign(v.slice(), { 1: f[1] || v[1], 7: f[2] || v[7] }));
+    }
+    return out;
+  };
+  const byKey = new Map();
+  for (const t of baseTitles) {
+    if (t.k === 's') { for (const s of t.S) { for (const e of s.E) e.v = keep(e.v); s.E = s.E.filter(e => e.v.length); } t.S = t.S.filter(s => s.E.length); }
+    else t.V = keep(t.V);
+    byKey.set(t.k + '|' + t.aka, t);
+  }
+  const fresh = new Map(); let unplaced = 0;
+  for (const f of lib.files) {
+    if (used.has(f[0])) continue;
+    const p = parseName(f[0]);
+    if (!p.key || p.pack) { unplaced++; continue; }
+    const kind = p.season != null ? 's' : 'm';
+    const t = byKey.get(kind + '|' + p.key);
+    if (t) { attachFile(t, p, f); continue; } // a new episode or version of a title Nightcap knows, or one coming back
+    const k = kind + '|' + p.key;
+    if (!fresh.has(k)) fresh.set(k, { kind, key: p.key, items: [] });
+    fresh.get(k).items.push([f, p]);
+  }
+  const ids = new Set(baseTitles.map(t => t.id));
+  const out = baseTitles.filter(t => (t.k === 's' ? t.S.length : t.V.length));
+  for (const g of fresh.values()) {
+    const meta = (lib.meta && lib.meta[metaKey(g.kind, g.key)]) || null;
+    let id = `n-${g.kind}-${slugify(g.key)}`; while (ids.has(id)) id += '-x'; ids.add(id);
+    const years = g.items.map(([, p]) => p.year).filter(Boolean);
+    const stampYear = Math.floor(Math.max(...g.items.map(([f]) => f[2] || 0)) / 1e8) || NOW.getFullYear();
+    const t = { id, k: g.kind, t: meta && meta.t ? meta.t : g.items[0][1].raw.replace(/~/g, ' / '), y: (meta && meta.y) || (years.length ? Math.min(...years) : stampYear),
+      g: (meta && meta.g) || [], o: (meta && meta.o) || '', d: (meta && meta.d) || '', aka: g.key, fresh: 1 };
+    if (!(meta && meta.y) && !years.length) t.yq = 'guess';
+    if (g.kind === 's') t.S = []; else t.V = [];
+    for (const [f, p] of g.items) attachFile(t, p, f);
+    if (t.k === 's' ? t.S.length : t.V.length) out.push(t); else unplaced += g.items.length;
+  }
+  for (const t of out) {
+    const vs = t.k === 's' ? t.S.flatMap(s => s.E.flatMap(e => e.v)) : t.V;
+    t.add = Math.max(...vs.map(v => v[7] || 0), 0);
+  }
+  out.sort((a, b) => b.add - a.add);
+  return { titles: out, skipped: (lib.other || []).slice(), unplaced };
+}
+function loadLib(k) {
+  const l = store.get(k, null);
+  return l && Array.isArray(l.files) && l.files.every(f => Array.isArray(f) && typeof f[0] === 'string') ? l : null;
+}
+let LIB = loadLib('lib');
 
 /* ============================================================
    Derived catalog fields
@@ -542,28 +747,36 @@ function persist() {
 const QRANK = { '2160p': 4, '1080p': 3, '1080i': 3, '720p': 2, '576p': 1, '480p': 1 };
 const LANG = { TR: 'Turkish', EN: 'English', FR: 'French', DE: 'German' };
 const langList = code => code === 'MULTI' ? ['several languages'] : code.split('-').map(c => LANG[c] || c);
-let NEWEST = 0, N_EPS = 0, N_FILES = 0;
-TITLES.forEach((t, i) => {
-  t.i = i; byId.set(t.id, t);
-  const vs = [];
-  if (t.k === 's') { t.eps = []; for (const s of t.S) for (const e of s.E) { t.eps.push({ s: s.n, e: e.e, v: e.v }); vs.push(...e.v); } N_EPS += t.eps.length; }
-  else vs.push(...t.V);
-  N_FILES += vs.length;
-  const b = { res: '', hdr: '', atmos: false, dual: false, langs: [] };
-  for (const v of vs) {
-    if ((QRANK[v[2]] || 0) > (QRANK[b.res] || 0)) b.res = v[2];
-    if (v[3]) b.hdr = v[3] === 'DoVi' ? 'Dolby Vision' : 'HDR';
-    if (v[4]) b.atmos = true;
-    if (v[5]) b.dual = true;
-    if (v[6]) for (const l of langList(v[6])) if (!b.langs.includes(l)) b.langs.push(l);
-  }
-  t.best = b;
-  t.idx = norm([t.t, t.aka, t.o, t.g.map(gName).join(' '), t.y, t.k === 's' ? 'series show tv' : 'film movie'].join(' '));
-  t.idx2 = norm(t.d);
-  NEWEST = Math.max(NEWEST, t.y);
-});
-const N_SERIES = TITLES.filter(t => t.k === 's').length;
-const N_FILMS = TITLES.length - N_SERIES;
+let NEWEST = 0, N_EPS = 0, N_FILES = 0, N_SERIES = 0, N_FILMS = 0, LIB_UNPLACED = 0;
+function deriveCatalog() {
+  const base = JSON.parse(CATALOG_TEXT);
+  let list = base.titles; SKIPPED = base.skipped || []; LIB_UNPLACED = 0;
+  if (LIB) { const r = applyLibrary(list, LIB); list = r.titles; SKIPPED = r.skipped; LIB_UNPLACED = r.unplaced; }
+  TITLES.length = 0; byId.clear(); NEWEST = 0; N_EPS = 0; N_FILES = 0;
+  list.forEach((t, i) => {
+    TITLES.push(t);
+    t.i = i; byId.set(t.id, t);
+    const vs = [];
+    if (t.k === 's') { t.eps = []; for (const s of t.S) for (const e of s.E) { t.eps.push({ s: s.n, e: e.e, v: e.v }); vs.push(...e.v); } N_EPS += t.eps.length; }
+    else vs.push(...t.V);
+    N_FILES += vs.length;
+    const b = { res: '', hdr: '', atmos: false, dual: false, langs: [] };
+    for (const v of vs) {
+      if ((QRANK[v[2]] || 0) > (QRANK[b.res] || 0)) b.res = v[2];
+      if (v[3]) b.hdr = v[3] === 'DoVi' ? 'Dolby Vision' : 'HDR';
+      if (v[4]) b.atmos = true;
+      if (v[5]) b.dual = true;
+      if (v[6]) for (const l of langList(v[6])) if (!b.langs.includes(l)) b.langs.push(l);
+    }
+    t.best = b;
+    t.idx = norm([t.t, t.aka, t.o, t.g.map(gName).join(' '), t.y, t.k === 's' ? 'series show tv' : 'film movie'].join(' '));
+    t.idx2 = norm(t.d);
+    if (t.yq !== 'guess') NEWEST = Math.max(NEWEST, t.y);
+  });
+  N_SERIES = TITLES.filter(t => t.k === 's').length;
+  N_FILMS = TITLES.length - N_SERIES;
+}
+deriveCatalog();
 
 /* ============================================================
    Poster system: every title gets generated artwork, styled by genre
@@ -671,8 +884,10 @@ function buildStyles() {
     layers.push(`linear-gradient(160deg, ${hsla(P.a[0], P.a[1], P.a[2])}, ${hsla(P.b[0], P.b[1], P.b[2])})`);
     css.push(`.gt-${g}{--ink:${P.ink};--scrim:${P.dark ? 'rgba(6,7,16,.55)' : 'rgba(255,255,255,.4)'};background:${layers.join(',')}}`);
   }
-  const st = document.createElement('style'); st.textContent = css.join('\n'); document.head.appendChild(st);
+  if (!STYLE_EL) { STYLE_EL = document.createElement('style'); document.head.appendChild(STYLE_EL); }
+  STYLE_EL.textContent = css.join('\n');
 }
+let STYLE_EL = null;
 
 /* ---------- title typesetting: break lines and size type to fill the art ---------- */
 let mctx = null;
@@ -712,7 +927,7 @@ function fitText(raw, fontKey, mode, lay) {
 }
 const FIT = new Map();
 function fitTitle(t, mode) {
-  const key = t.i + '|' + mode;
+  const key = t.id + '|' + mode + '|' + t.t;
   if (!FIT.has(key)) {
     const lay = mode === 'p' ? t.sty.lay : 't';
     let f = fitText(t.t, t.sty.font, mode, lay); f.font = t.sty.font;
@@ -811,9 +1026,9 @@ function buildRows(kind) {
   if (cw.length) push('byw', `Because you watched ${cw[0].t.t}`, similar(cw[0].t, pool, 20), { min: 3 });
   const list = S.list.slice().reverse().map(id => byId.get(id)).filter(t => t && (!kind || t.k === kind));
   if (list.length) push('list', 'My List', list, { min: 1 });
-  if (!kind) { const top = pool.filter(t => t.top).sort((a, b) => a.top - b.top); rows.push({ id: 'top', title: 'Top 10 acclaimed picks', type: 'top', items: top, all: top }); }
+  if (!kind) { const top = pool.filter(t => t.top).sort((a, b) => a.top - b.top); if (top.length >= 3) rows.push({ id: 'top', title: top.length === 10 ? 'Top 10 acclaimed picks' : 'Acclaimed picks', type: 'top', items: top, all: top }); }
   push('added', 'Just added', pool.slice().sort((a, b) => b.add - a.add || a.i - b.i).slice(0, 40), { limit: 20 });
-  push('new', `New in ${NEWEST}`, daily(pool.filter(t => t.y >= NEWEST)));
+  push('new', `New in ${NEWEST}`, daily(pool.filter(t => t.y >= NEWEST && t.yq !== 'guess')));
   rows.push({ id: 'pick', type: 'pickbar' });
   push('thr', 'Thrillers', daily(pool.filter(t => has(t, 'Thriller'))));
   push('com', 'Comedies', daily(pool.filter(t => has(t, 'Comedy'))));
@@ -831,11 +1046,11 @@ function buildRows(kind) {
   push('true', 'Based on real events', daily(pool.filter(t => has(t, 'TrueStory'))));
   push('sup', 'Superheroes', daily(pool.filter(t => has(t, 'Superhero'))));
   push('kr', 'From Korea', daily(pool.filter(t => t.o === 'Korean')));
-  push('old', 'Classics from before 2000', daily(pool.filter(t => t.y < 2000)));
+  push('old', 'Classics from before 2000', daily(pool.filter(t => t.y < 2000 && t.yq !== 'guess')));
   return rows;
 }
 
-const cardLabel = t => `${t.t}, ${t.y}, ${t.k === 's' ? 'series' : 'film'}${isDone(t) ? ', watched' : ''}`;
+const cardLabel = t => `${t.t}, ${t.yq === 'guess' ? '' : t.y + ', '}${t.k === 's' ? 'series' : 'film'}${isDone(t) ? ', watched' : ''}`;
 const seenBadge = t => isDone(t) ? `<span class="pst-seen">${ICON.check}</span>` : '';
 const cardHTML = t => `<button class="card" type="button" data-open="${t.id}" aria-label="${esc(cardLabel(t))}">${posterHTML(t, 'p', seenBadge(t))}</button>`;
 function cwHTML({ t, p }) {
@@ -880,7 +1095,7 @@ function chooseHero(kind) {
 }
 function renderHome(keepHero) {
   const kind = kindOf();
-  if (!keepHero || !S.heroId || (kind && byId.get(S.heroId).k !== kind)) S.heroId = chooseHero(kind).id;
+  if (!keepHero || !S.heroId || !byId.get(S.heroId) || (kind && byId.get(S.heroId).k !== kind)) S.heroId = chooseHero(kind).id;
   const rows = buildRows(kind);
   ROWS = new Map(rows.map(r => [r.id, r]));
   const keep = {}; $$('.row').forEach(el => { keep[el.dataset.row] = el.querySelector('.scroller').scrollLeft; });
@@ -946,7 +1161,7 @@ function refreshDetail() {
 function detailHTML(t, sn) {
   const isS = t.k === 's';
   const b = t.best;
-  const meta = [String(t.y), isS ? (t.S.length > 1 ? plural(t.S.length, 'season') : plural(t.eps.length, 'episode')) : 'Film'];
+  const meta = [t.yq === 'guess' ? 'New in your library' : String(t.y), isS ? (t.S.length > 1 ? plural(t.S.length, 'season') : plural(t.eps.length, 'episode')) : 'Film'];
   if (t.o) meta.push(t.o);
   const q = [];
   if (b.res) q.push(b.res === '2160p' ? '4K' : b.res);
@@ -970,8 +1185,8 @@ function detailHTML(t, sn) {
       <button class="act" type="button" data-copy="${t.id}">${ICON.copy}<span>${S.base ? 'Copy link' : 'Copy file name'}</span></button>
       ${S.tmdb ? `<button class="act" type="button" data-art="${t.id}">${ICON.image}<span>Poster</span></button>` : ''}
     </div>
-    <p class="d-blurb">${esc(t.d)}</p>
-    <div class="genres-line">Genres: ${t.g.map(g => `<button type="button" data-genre="${g}">${esc(gName(g))}</button>`).join(', ')}</div>
+    ${t.d ? `<p class="d-blurb">${esc(t.d)}</p>` : t.fresh ? `<p class="d-blurb note">${S.tmdb ? 'TMDB had no clear match for this one. Choose Poster to pick the right title and fill in its details.' : 'New from your library. Add a TMDB key in Settings to fill in its details and poster.'}</p>` : ''}
+    ${t.g.length ? `<div class="genres-line">Genres: ${t.g.map(g => `<button type="button" data-genre="${g}">${esc(gName(g))}</button>`).join(', ')}</div>` : ''}
     ${isS ? episodesHTML(t, sn) : versionsHTML(t)}
     ${moreHTML(t)}
     ${filesHTML(t, sn)}
@@ -1155,6 +1370,7 @@ function renderSettings(reason) {
       <form class="field" data-form="key" autocomplete="off"><input id="key-in" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="${S.base ? 'Saved. Paste to replace' : 'Key or full link'}" aria-label="Key or full link"><button class="btn btn-play btn-small" type="submit">Save key</button></form>
       ${S.base ? `<p class="mono">Links look like ${esc(maskBase(S.base))}file-name.mkv</p><div class="btn-row"><button class="btn btn-line btn-small" type="button" data-forget-key>Forget key</button></div>` : ''}
     </section>
+    ${libSectionHTML()}
     <section aria-labelledby="set-tmdb"><h3 id="set-tmdb">Posters from TMDB</h3>
       <p>Paste your TMDB API key or API Read Access Token (either works) to swap Nightcap’s artwork for real posters and backdrops. Each title is looked up on TMDB and the images load from TMDB’s servers. Your playback key is never sent there.</p>
       <form class="field" data-form="tmdb" autocomplete="off"><input id="tmdb-in" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="${S.tmdb ? 'Saved. Paste to replace' : 'API key or read access token'}" aria-label="TMDB API key or read access token"><button class="btn btn-play btn-small" type="submit">Save key</button></form>
@@ -1162,11 +1378,11 @@ function renderSettings(reason) {
       <div class="btn-row" id="tmdb-btns">${tmdbBtnsHTML()}</div>
     </section>
     <section aria-labelledby="set-player"><h3 id="set-player">Open videos with</h3><div class="radios">${P.map(([v, l, d]) => `<label><input type="radio" name="player" value="${v}"${S.player === v ? ' checked' : ''}><span>${l}<small>${d}</small></span></label>`).join('')}</div></section>
-    <section aria-labelledby="set-data"><h3 id="set-data">Your data</h3><p>Your keys, My List, watched marks and Continue watching are kept in this browser only.</p>
+    <section aria-labelledby="set-data"><h3 id="set-data">Your data</h3><p>Your keys, library address, My List, watched marks and Continue watching are kept in this browser only.</p>
       <label class="check"><input type="checkbox" data-remember${S.remember ? ' checked' : ''}${store.ok ? '' : ' disabled'}> Remember keys on this device</label>
       ${store.ok ? '' : '<p>This viewer does not allow saving, so your keys, My List and watch history reset when it closes. Download the file and open it in a browser to keep them.</p>'}
       <div class="btn-row"><button class="btn btn-line btn-small" type="button" data-clear="history">Clear watch history</button><button class="btn btn-line btn-small" type="button" data-clear="list">Clear My List</button></div></section>
-    <section aria-labelledby="set-about"><h3 id="set-about">About this collection</h3><p>${TITLES.length} titles from your index: ${N_SERIES} series with ${N_EPS.toLocaleString('en')} episodes, and ${N_FILMS} films. ${N_FILES.toLocaleString('en')} video files in all.${SKIPPED.length ? ` ${SKIPPED.length} .rar archives were left out because they can't be played.` : ''} Without a TMDB key, Nightcap makes no network requests, and links open only when you press Play.</p>
+    <section aria-labelledby="set-about"><h3 id="set-about">About this collection</h3><p id="about-text">${aboutText()}</p>
       <p class="fine">Posters and backdrops come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB. <a href="https://www.themoviedb.org" target="_blank" rel="noopener noreferrer">themoviedb.org</a></p></section>
   </div>`;
 }
@@ -1271,6 +1487,7 @@ function artImg(t, mode, eager) {
 }
 // swap artwork in place for every poster of a title already on screen
 function applyArt(t) {
+  t = t && byId.get(t.id);
   if (!t) return;
   $$(`.pst[data-t="${t.i}"]`).forEach(el => {
     const mode = el.dataset.m;
@@ -1334,6 +1551,7 @@ function simT(a, b) {
   return .75 * (2 * n / (ta.size + tb.size));
 }
 function yearFit(t, ty, cy) {
+  if (t.yq === 'guess') return .7; // year unknown: only the download date
   if (!cy) return .3;
   const d = cy - t.y;
   if (ty === 'tv') return d === 0 ? 1 : d < 0 ? Math.max(.4, 1 + .05 * d) : d === 1 ? .6 : 0;
@@ -1369,21 +1587,24 @@ function variants(t) {
 }
 const searchParams = (ty, q, yr) => { const p = { query: q, include_adult: 'false', language: 'en-US', page: '1' }; if (yr) p[ty === 'tv' ? 'first_air_date_year' : 'primary_release_year'] = String(yr); return p; };
 const pack = (r, ty) => ({ id: r.id, ty, p: cleanPath(r.poster_path), b: cleanPath(r.backdrop_path) });
-async function matchTitle(t) {
+async function findTmdb(t) {
   const ty = t.k === 's' ? 'tv' : 'movie';
+  const years = t.y && t.yq !== 'guess' ? [t.y, 0] : [0];
   for (const q of variants(t)) {
-    for (const yr of [t.y, 0]) {
+    for (const yr of years) {
       const r = await tmdbGet(`/search/${ty}`, searchParams(ty, q, yr));
       const b = bestOf(t, q, r && r.results, ty);
-      if (b) return pack(b, ty);
+      if (b) return { r: b, ty };
     }
   }
+  if (t.yq === 'guess') return null;
   // last try: the same title catalogued as the other kind (a film released as a mini-series, say)
   const other = ty === 'tv' ? 'movie' : 'tv';
   const r = await tmdbGet(`/search/${other}`, searchParams(other, t.t, t.y));
   const b = bestOf(t, t.t, r && r.results, other, .95);
-  return b ? pack(b, other) : null;
+  return b ? { r: b, ty: other } : null;
 }
+async function matchTitle(t) { const h = await findTmdb(t); return h ? pack(h.r, h.ty) : null; }
 
 const TM = { gen: 0, running: false, checking: false, done: 0, total: 0, err: '' };
 function startMatching(force) {
@@ -1392,7 +1613,7 @@ function startMatching(force) {
   const seenIdx = new Set(), order = [];
   $$('#home .pst[data-t]').forEach(el => { const i = +el.dataset.t; if (!seenIdx.has(i)) { seenIdx.add(i); order.push(TITLES[i]); } });
   TITLES.forEach(t => { if (!seenIdx.has(t.i)) order.push(t); });
-  const todo = order.filter(t => force ? !(ART[t.id] && ART[t.id].m) : !(t.id in ART));
+  const todo = order.filter(t => (force ? !(ART[t.id] && ART[t.id].m) : !(t.id in ART)) && !(t.fresh && needsEnrich(t)));
   const gen = ++TM.gen; TM.err = '';
   if (!todo.length) { TM.running = false; updTmdbStatus(); return; }
   TM.running = true; TM.done = 0; TM.total = todo.length; updTmdbStatus();
@@ -1481,7 +1702,7 @@ async function saveTmdbKey(raw) {
     if ($('#dlg-settings').open) renderSettings();
     toast('TMDB key saved. Finding posters…');
     refreshDetail();
-    startMatching(false);
+    refreshArtwork();
   } catch (e) {
     TM.checking = false; TM.err = e.code === 'auth' ? 'auth' : e.code === 'network' ? 'network' : 'other'; updTmdbStatus();
   }
@@ -1540,13 +1761,297 @@ function chooseArt(i) {
   const x = AP.results[i], t = AP.t; if (!x || !t) return;
   ART[t.id] = { id: x.id, ty: AP.kind === 's' ? 'tv' : 'movie', p: cleanPath(x.poster_path), b: cleanPath(x.backdrop_path), m: 1 };
   HERO_FAIL.delete(t.id); saveArt(true); applyArt(t);
-  $('#dlg-art').close(); toast(`Poster updated: ${t.t}`);
+  $('#dlg-art').close();
+  if (t.fresh && LIB) { LIB.meta = LIB.meta || {}; LIB.meta[metaKey(t.k, t.aka)] = metaFromTmdb(x, AP.kind === 's' ? 'tv' : 'movie'); saveLib(); catalogChanged(); }
+  toast(`Poster updated: ${byId.get(t.id) ? byId.get(t.id).t : t.t}`);
   if (t.id === S.heroId) ensureHeroArt(t);
 }
 function chooseNoArt() {
   const t = AP.t; if (!t) return;
   ART[t.id] = { none: 1, m: 1 }; saveArt(true); applyArt(t);
   $('#dlg-art').close(); toast(`Using Nightcap artwork for ${t.t}`);
+}
+
+/* ============================================================
+   Library sync: keep Nightcap in step with the live index, so it only shows what can be played
+   ============================================================ */
+const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
+const TMDB_GENRES = { 28: ['Action'], 12: ['Adventure'], 16: ['Animation'], 35: ['Comedy'], 80: ['Crime'], 99: ['Documentary'], 18: ['Drama'], 10751: ['Family'], 14: ['Fantasy'], 36: ['History'], 27: ['Horror'], 10402: ['Musical'], 9648: ['Mystery'], 10749: ['Romance'], 878: ['SciFi'], 53: ['Thriller'], 10752: ['War'], 37: ['Western'], 10759: ['Action', 'Adventure'], 10762: ['Family'], 10765: ['SciFi', 'Fantasy'], 10768: ['War'] };
+const ISO_NAME = { es: 'Spanish', fr: 'French', ko: 'Korean', tr: 'Turkish', de: 'German', sv: 'Swedish', zh: 'Chinese', ja: 'Japanese', hi: 'Hindi', it: 'Italian', tl: 'Filipino', no: 'Norwegian', nb: 'Norwegian', ru: 'Russian', cn: 'Cantonese', pt: 'Portuguese', da: 'Danish', nl: 'Dutch', pl: 'Polish', fi: 'Finnish', is: 'Icelandic', ar: 'Arabic', he: 'Hebrew', th: 'Thai', id: 'Indonesian', te: 'Telugu', ta: 'Tamil', ml: 'Malayalam', uk: 'Ukrainian', cs: 'Czech', hu: 'Hungarian', ro: 'Romanian', el: 'Greek', fa: 'Persian' };
+function shortBlurb(s) {
+  s = String(s || '').replace(/\s+/g, ' ').trim(); if (!s) return '';
+  let out = '';
+  for (const part of s.match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [s]) { if (out && (out + part).length > 170) break; out += part; }
+  out = out.trim();
+  return out.length > 210 ? out.slice(0, 200).replace(/\s+\S*$/, '') + '…' : out;
+}
+function metaFromTmdb(r, ty) {
+  const g = [];
+  for (const id of r.genre_ids || []) for (const x of own(TMDB_GENRES, id) || []) if (!g.includes(x)) g.push(x);
+  const lang = r.original_language && r.original_language !== 'en' ? own(ISO_NAME, r.original_language) || '' : '';
+  return { t: String(r.title || r.name || '').slice(0, 120), y: parseInt(String(r.release_date || r.first_air_date || '').slice(0, 4), 10) || 0, g: g.slice(0, 4), o: lang, d: shortBlurb(r.overview), src: 'tmdb', ty };
+}
+const needsEnrich = t => { const m = LIB && LIB.meta && LIB.meta[metaKey(t.k, t.aka)]; return !(m && (m.src === 'tmdb' || m.tried)); };
+// titles that only exist in the live index get their name, year, genres and blurb from TMDB
+let ENRICHING = false;
+async function enrichFresh() {
+  if (!S.tmdb || !LIB || ENRICHING) return;
+  const queue = TITLES.filter(t => t.fresh && needsEnrich(t));
+  if (!queue.length) return;
+  ENRICHING = true; LIB.meta = LIB.meta || {}; let changed = false;
+  const worker = async () => {
+    while (queue.length) {
+      const t = queue.shift(); const mk = metaKey(t.k, t.aka);
+      try {
+        const hit = await findTmdb(t);
+        if (hit) { LIB.meta[mk] = metaFromTmdb(hit.r, hit.ty); if (!(ART[t.id] && ART[t.id].m)) ART[t.id] = pack(hit.r, hit.ty); }
+        else { LIB.meta[mk] = Object.assign({}, LIB.meta[mk], { tried: 1 }); if (!(t.id in ART)) ART[t.id] = 0; }
+        changed = true;
+      } catch (e) { if (e.code === 'auth' || e.code === 'network' || e.code === 'nokey') queue.length = 0; }
+    }
+  };
+  try { await Promise.all([worker(), worker(), worker()]); } finally { ENRICHING = false; }
+  if (changed) { saveLib(); saveArt(true); catalogChanged(); }
+}
+let artTimer2 = null;
+function refreshArtwork() { clearTimeout(artTimer2); artTimer2 = setTimeout(() => { enrichFresh().then(() => startMatching(false)); }, 60); }
+
+const SY = { busy: false, stage: '', err: '', status: 0, pending: null };
+let HAS_UNDO = !!store.get('libundo', null);
+class LibError extends Error { constructor(code, status) { super(code); this.code = code; this.status = status || 0; } }
+function saveLib() { if (LIB) store.set('lib', LIB); else store.del('lib'); }
+// a folder address, a link to any file in it, or just the key
+function parseSource(input) {
+  const s = String(input || '').trim().replace(/^<|>$/g, '');
+  if (!s) return null;
+  if (/\(PRIVATE\)/i.test(s)) return { err: 'private' };
+  if (!/^https?:\/\//i.test(s)) return /[\s/?#]/.test(s) ? null : { url: LINK_HOST + encodeURIComponent(s) + '/history/' };
+  let u; try { u = new URL(s); } catch (e) { return null; }
+  let path = u.pathname;
+  if (VIDEO_RE.test(path)) path = path.slice(0, path.lastIndexOf('/') + 1);
+  if (!path.endsWith('/')) path += '/';
+  return { url: u.origin + path + u.search };
+}
+// show where the library comes from without showing the key: every folder is masked except a plain last name like "history"
+function maskUrl(src) {
+  try {
+    const u = new URL(src); const parts = u.pathname.split('/').filter(Boolean);
+    const last = parts.length && /^[a-z][a-z _-]{0,15}$/i.test(parts[parts.length - 1]) ? parts.pop() : null;
+    return u.origin + '/' + parts.map(p => '•'.repeat(Math.min(12, Math.max(6, p.length)))).concat(last ? [last] : []).join('/') + '/';
+  } catch (e) { return '•••'; }
+}
+async function fetchListing(url) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 30000) : 0;
+  try {
+    let r;
+    try { r = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: ctl ? ctl.signal : undefined }); }
+    catch (e) { throw new LibError(e && e.name === 'AbortError' ? 'timeout' : 'network'); }
+    if (!r.ok) throw new LibError('http', r.status);
+    try { return await r.text(); } catch (e) { throw new LibError('network'); }
+  } finally { clearTimeout(timer); }
+}
+function indexCatalog(list) {
+  const m = new Map();
+  for (const t of list) {
+    const files = new Map(), eps = new Set();
+    if (t.k === 's') for (const s of t.S) for (const e of s.E) { eps.add(s.n + '|' + e.e); for (const v of e.v) files.set(v[0], v[2]); }
+    else for (const v of t.V) files.set(v[0], v[2]);
+    m.set(t.id, { t: t.t, k: t.k, files, eps });
+  }
+  return m;
+}
+function diffIndex(before, after) {
+  const n = { fresh: 0, gone: 0, epsAdded: 0, epsGone: 0, versAdded: 0, versGone: 0, filesBefore: 0, filesAfter: 0 };
+  const d = { before: before.size, after: after.size, fresh: [], added: [], gone: [], removed: [], n };
+  for (const x of before.values()) n.filesBefore += x.files.size;
+  for (const x of after.values()) n.filesAfter += x.files.size;
+  const minus = (a, b) => [...a].filter(x => !b.has(x));
+  for (const [id, a] of after) {
+    const b = before.get(id);
+    if (!b) { n.fresh++; d.fresh.push({ t: a.t, k: a.k, n: a.k === 's' ? a.eps.size : 1 }); continue; }
+    if (a.k === 's') {
+      const add = minus(a.eps, b.eps).map(x => x.split('|').map(Number)), rem = minus(b.eps, a.eps).map(x => x.split('|').map(Number));
+      if (add.length) d.added.push({ t: a.t, k: 's', l: add }); if (rem.length) d.removed.push({ t: a.t, k: 's', l: rem });
+      n.epsAdded += add.length; n.epsGone += rem.length;
+    } else {
+      const add = minus(a.files.keys(), b.files).map(f => a.files.get(f)), rem = minus(b.files.keys(), a.files).map(f => b.files.get(f));
+      if (add.length && b.files.size) { d.added.push({ t: a.t, k: 'm', l: add }); n.versAdded += add.length; }
+      if (rem.length && a.files.size) { d.removed.push({ t: a.t, k: 'm', l: rem }); n.versGone += rem.length; }
+    }
+  }
+  for (const [id, b] of before) if (!after.has(id)) { n.gone++; d.gone.push({ t: b.t, k: b.k }); }
+  for (const k of ['fresh', 'added', 'gone', 'removed']) d[k] = d[k].slice(0, 80); // keep the stored report small
+  return d;
+}
+function diffSentence(d) {
+  if (!d) return '';
+  const n = d.n, p = [];
+  if (n.fresh) p.push(plural(n.fresh, 'new title'));
+  if (n.epsAdded) p.push(plural(n.epsAdded, 'new episode'));
+  if (n.versAdded) p.push(plural(n.versAdded, 'new version'));
+  if (n.gone) p.push(`${plural(n.gone, 'title')} gone`);
+  if (n.epsGone) p.push(`${plural(n.epsGone, 'episode')} gone`);
+  if (n.versGone) p.push(`${plural(n.versGone, 'version')} gone`);
+  return p.join(', ');
+}
+function epRanges(pairs) {
+  const by = new Map();
+  for (const [s, e] of pairs) { if (!by.has(s)) by.set(s, new Set()); by.get(s).add(e); }
+  return [...by].sort((a, b) => a[0] - b[0]).map(([s, es]) => `S${s}:E${rangesText([...es].sort((a, b) => a - b))}`).join(', ');
+}
+const verNames = l => [...new Set(l.map(r => (r === '2160p' ? '4K' : r || 'video')))].join(' and ');
+function whenText(ms) {
+  const d = new Date(ms), now = new Date();
+  const hm = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5);
+  if (days === 0) return `today at ${hm}`;
+  if (days === 1) return `yesterday at ${hm}`;
+  return `on ${d.getDate()} ${d.toLocaleString('en-GB', { month: 'short' })} at ${hm}`;
+}
+let BASE_DATE_TXT = '';
+function baseDate() {
+  if (!BASE_DATE_TXT) { const st = Math.max(...JSON.parse(CATALOG_TEXT).titles.map(t => t.add || 0)); const y = Math.floor(st / 1e8), m = Math.floor(st / 1e6) % 100, d = Math.floor(st / 1e4) % 100; BASE_DATE_TXT = new Date(y, m - 1, d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }); }
+  return BASE_DATE_TXT;
+}
+
+async function syncNow(opts = {}) {
+  if (SY.busy) return false;
+  Object.assign(SY, { busy: true, err: '', status: 0, pending: null, stage: opts.text != null ? 'Reading the listing…' : 'Reading your library…' });
+  updLibStatus(true);
+  let applied = false;
+  try {
+    let text = opts.text;
+    if (text == null) { if (!S.libsrc) throw new LibError('nosource'); text = await fetchListing(S.libsrc); }
+    const parsed = parseListing(text);
+    if (!parsed.files.length) throw new LibError('empty');
+    SY.stage = `Comparing ${parsed.files.length.toLocaleString('en')} files with Nightcap…`; updLibStatus();
+    const next = { v: 1, at: Date.now(), via: opts.via || 'url', files: parsed.files, other: parsed.other.slice(0, 200), meta: (LIB && LIB.meta) || {} };
+    next.diff = diffIndex(indexCatalog(TITLES), indexCatalog(applyLibrary(JSON.parse(CATALOG_TEXT).titles, next).titles));
+    const n = next.diff.n;
+    // a listing that would empty out the library is more likely a broken page than a real change
+    const risky = (n.gone >= 10 && n.gone > .3 * next.diff.before) || (n.filesBefore >= 50 && n.filesAfter < .5 * n.filesBefore);
+    if (risky && !opts.force) { SY.pending = next; if (opts.auto) toast('Library sync is waiting: this listing would remove a lot. Check it in Settings.'); return false; }
+    commitLib(next, opts); applied = true;
+  } catch (e) {
+    SY.err = (e && e.code) || 'other'; SY.status = (e && e.status) || 0;
+    if (!opts.auto && !$('#dlg-settings').open) toast(libErrText(SY.err, SY.status));
+  } finally { SY.busy = false; updLibStatus(true); }
+  return applied;
+}
+function commitLib(next, opts = {}) {
+  const msg = diffSentence(next.diff);
+  if (msg) { store.set('libundo', { lib: LIB || null }); HAS_UNDO = true; next.diffAt = next.at; }
+  else if (LIB && LIB.diff) { next.diff = LIB.diff; next.diffAt = LIB.diffAt || LIB.at; } // nothing new: keep showing the last real changes
+  LIB = next; saveLib();
+  if (msg || !opts.quietSame) catalogChanged();
+  if (msg || !opts.auto) toast(msg ? `Library synced: ${msg}` : 'Your library is up to date');
+  if (msg) refreshArtwork();
+}
+function undoSync() {
+  const u = store.get('libundo', null); if (!u) return;
+  LIB = u.lib && Array.isArray(u.lib.files) ? u.lib : null; saveLib();
+  store.del('libundo'); HAS_UNDO = false; SY.pending = null; SY.err = '';
+  catalogChanged(); refreshArtwork();
+  toast(LIB ? 'Last sync undone' : 'Back to the list Nightcap was built from');
+}
+// rebuild everything that depends on the catalog, keeping open sheets where they make sense
+function catalogChanged() {
+  deriveCatalog(); buildStyles();
+  const det = $('#dlg-detail');
+  if (det.open && D && !byId.get(D.id)) det.close(); else refreshDetail();
+  if ($('#dlg-browse').open && B) { B.items = B.items.map(x => byId.get(x.id)).filter(Boolean); renderBrowse(true); }
+  if ($('#dlg-search').open) renderResults();
+  renderHome(true);
+  updLibStatus(true);
+  const ab = $('#about-text'); if (ab) ab.innerHTML = aboutText();
+  updTmdbStatus();
+}
+function libErrText(code, status) {
+  switch (code) {
+    case 'format': return 'That doesn’t look like a folder address. Paste the full address of your index folder, starting with https://.';
+    case 'private': return 'Replace “(PRIVATE)” with your real key first.';
+    case 'nosource': return 'Add your index folder address first.';
+    case 'http': return `Your file host answered with an error (${status}). Check the address and try again.`;
+    case 'timeout': return 'Your file host took too long to answer. Try again in a moment.';
+    case 'network': return navigator.onLine === false ? 'You’re offline. Connect and try again.' : 'Couldn’t read the listing. Either the address is wrong or your file host doesn’t let other pages read it. If the address opens fine in your browser, use “Sync from a copy of the listing” below.';
+    case 'empty': return 'No video files found there. Check that the address opens the page that lists your files.';
+    case 'read': return 'Couldn’t read that file. Choose the page you saved from your index folder.';
+    default: return 'Something went wrong reading the listing. Try again.';
+  }
+}
+function libStatusText() {
+  if (SY.busy) return SY.stage;
+  if (SY.err) return libErrText(SY.err, SY.status);
+  if (SY.pending) { const d = SY.pending.diff; return `This listing would take Nightcap from ${d.before} titles to ${d.after}, so nothing has changed yet. If the page looked incomplete, try again later.`; }
+  if (LIB) return `Synced ${whenText(LIB.at)}${LIB.via === 'url' ? '' : ' from a copy of the listing'}. ${TITLES.length.toLocaleString('en')} titles, ${N_FILES.toLocaleString('en')} files.${S.libsrc ? '' : ' Add your index folder address to keep it current on its own.'}`;
+  return S.libsrc ? 'Not synced yet.' : `Nightcap is showing the list it was built from on ${baseDate()}.`;
+}
+function libBtnsHTML() {
+  if (SY.pending) return '<button class="btn btn-play btn-small" type="button" data-lib="apply">Apply anyway</button><button class="btn btn-line btn-small" type="button" data-lib="discard">Keep the current list</button>';
+  const b = [];
+  if (S.libsrc) b.push(`<button class="btn btn-play btn-small" type="button" data-lib="sync"${SY.busy ? ' disabled' : ''}>${SY.busy ? 'Syncing…' : 'Sync now'}</button>`);
+  if (HAS_UNDO) b.push(`<button class="btn btn-line btn-small" type="button" data-lib="undo"${SY.busy ? ' disabled' : ''}>Undo last sync</button>`);
+  if (S.libsrc) b.push('<button class="btn btn-line btn-small" type="button" data-lib="forget">Forget address</button>');
+  return b.join('');
+}
+function libReportHTML() {
+  const d = SY.pending ? SY.pending.diff : LIB && LIB.diff;
+  if (!d || !diffSentence(d)) return '';
+  const list = (arr, fmt, total) => esc(arr.slice(0, 6).map(fmt).join(', ')) + (total > 6 ? ` and ${total - 6} more` : '');
+  const rows = [];
+  if (d.fresh.length) rows.push(['New', list(d.fresh, x => `${x.t} (${x.k === 's' ? plural(x.n, 'episode') : 'film'})`, d.n.fresh)]);
+  const addE = d.added.filter(x => x.k === 's'), addV = d.added.filter(x => x.k === 'm');
+  if (addE.length) rows.push(['New episodes', list(addE, x => `${x.t} ${epRanges(x.l)}`, addE.length)]);
+  if (addV.length) rows.push(['New versions', list(addV, x => `${x.t} (${verNames(x.l)})`, addV.length)]);
+  if (d.gone.length) rows.push(['Gone', list(d.gone, x => x.t, d.n.gone)]);
+  const remE = d.removed.filter(x => x.k === 's'), remV = d.removed.filter(x => x.k === 'm');
+  if (remE.length) rows.push(['Episodes gone', list(remE, x => `${x.t} ${epRanges(x.l)}`, remE.length)]);
+  if (remV.length) rows.push(['Versions gone', list(remV, x => `${x.t} (${verNames(x.l)})`, remV.length)]);
+  const head = SY.pending ? 'This listing would change' : `Last changes, ${whenText(LIB.diffAt || LIB.at)}`;
+  return `<div class="lib-report"><p class="lib-sum">${head}: ${esc(diffSentence(d))}.</p><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
+}
+let libTick = false;
+function updLibStatus(full) {
+  const paint = () => {
+    const el = $('#lib-status'); if (el) el.textContent = libStatusText();
+    if (full) { const b = $('#lib-btns'); if (b) b.innerHTML = libBtnsHTML(); const r = $('#lib-report'); if (r) r.innerHTML = libReportHTML(); }
+  };
+  if (full) { paint(); return; }
+  if (libTick) return; libTick = true;
+  requestAnimationFrame(() => { libTick = false; paint(); });
+}
+function saveLibSource(raw) {
+  const r = parseSource(raw);
+  if (!r || r.err) { SY.err = r && r.err ? r.err : 'format'; updLibStatus(true); return; }
+  S.libsrc = r.url; SY.err = ''; SY.pending = null;
+  const alsoBase = !S.base && !r.url.includes('?');
+  if (alsoBase) S.base = r.url;
+  persist(); renderSettings(); refreshDetail();
+  toast(alsoBase ? 'Library address saved. Play links use this folder too.' : 'Library address saved');
+  syncNow({});
+}
+function aboutText() {
+  return `${TITLES.length} titles ${LIB ? `from your library, synced ${whenText(LIB.at)}` : `from your index as of ${baseDate()}`}: ${N_SERIES} series with ${N_EPS.toLocaleString('en')} episodes, and ${N_FILMS} films. ${N_FILES.toLocaleString('en')} video files in all.${SKIPPED.length ? ` ${plural(SKIPPED.length, 'file')} that can’t be played, like .rar archives, ${SKIPPED.length === 1 ? 'was' : 'were'} left out.` : ''}${LIB_UNPLACED ? ` ${plural(LIB_UNPLACED, 'file')} couldn’t be matched to a title.` : ''} Nightcap only goes online to sync your library and fetch TMDB posters, once you’ve set those up. Links open only when you press Play.`;
+}
+function libSectionHTML() {
+  return `<section aria-labelledby="set-lib"><h3 id="set-lib">Library</h3>
+      <p>Keep Nightcap in step with your file host, so it only shows what you can actually play. Paste the address of your index folder, the page that lists your files. It’s kept in this browser like your playback key, never in this file.</p>
+      <form class="field" data-form="lib" autocomplete="off"><input id="lib-in" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="${S.libsrc ? 'Saved. Paste to replace' : 'Index folder address'}" aria-label="Index folder address"><button class="btn btn-play btn-small" type="submit">Save</button></form>
+      ${!S.libsrc && S.base ? '<div class="btn-row"><button class="btn btn-line btn-small" type="button" data-lib="useplay">Use your playback folder</button></div>' : ''}
+      ${S.libsrc ? `<p class="mono">Syncing from ${esc(maskUrl(S.libsrc))}</p>` : ''}
+      <p class="status" id="lib-status" role="status">${esc(libStatusText())}</p>
+      <div class="btn-row" id="lib-btns">${libBtnsHTML()}</div>
+      ${S.libsrc ? `<label class="check"><input type="checkbox" data-autosync${S.autosync ? ' checked' : ''}> Sync each time Nightcap opens</label>` : ''}
+      <div id="lib-report">${libReportHTML()}</div>
+      <details class="lib-alt"><summary>Sync from a copy of the listing</summary>
+        <p>Use this if your file host won’t let Nightcap read the listing directly. Open your index folder in a browser, then either save the page, or select everything on it and copy it. Only file names, sizes and dates are kept.</p>
+        <div class="btn-row"><button class="btn btn-line btn-small" type="button" data-lib="file">Choose a saved page</button></div>
+        <input id="lib-file" type="file" accept=".htm,.html,.txt,text/html,text/plain" hidden>
+        <textarea id="lib-paste" rows="4" placeholder="Or paste the copied listing here" aria-label="Copied listing" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+        <div class="btn-row"><button class="btn btn-line btn-small" type="button" data-lib="paste">Sync from pasted text</button></div>
+      </details>
+    </section>`;
 }
 
 /* ---------- toast ---------- */
@@ -1560,7 +2065,7 @@ function toast(msg) {
    Events
    ============================================================ */
 document.addEventListener('click', e => {
-  const el = e.target.closest('[data-close],[data-play],[data-open],[data-list],[data-seen],[data-ep-seen],[data-copy],[data-season],[data-nav],[data-tab],[data-genre],[data-fgenre],[data-kind],[data-see],[data-cw-remove],[data-scroll],[data-mood],[data-fmt],[data-spin],[data-clear],[data-forget-key],[data-tmdb],[data-art],[data-art-pick],[data-art-none],[data-art-kind]');
+  const el = e.target.closest('[data-close],[data-play],[data-open],[data-list],[data-seen],[data-ep-seen],[data-copy],[data-season],[data-nav],[data-tab],[data-genre],[data-fgenre],[data-kind],[data-see],[data-cw-remove],[data-scroll],[data-mood],[data-fmt],[data-spin],[data-clear],[data-forget-key],[data-tmdb],[data-art],[data-art-pick],[data-art-none],[data-art-kind],[data-lib]');
   if (!el || el.disabled) return;
   const d = el.dataset;
   if (d.close !== undefined) { const dlg = el.closest('dialog'); if (dlg) dlg.close(); return; }
@@ -1621,6 +2126,17 @@ document.addEventListener('click', e => {
     markDirty(); return;
   }
   if (d.forgetKey !== undefined) { S.base = null; persist(); renderSettings(); toast('Key forgotten'); refreshDetail(); return; }
+  if (d.lib) {
+    if (d.lib === 'sync') syncNow({});
+    if (d.lib === 'useplay' && S.base) { S.libsrc = S.base; SY.err = ''; persist(); renderSettings(); syncNow({}); }
+    if (d.lib === 'forget') { S.libsrc = null; SY.err = ''; SY.pending = null; persist(); renderSettings(); toast(LIB ? 'Library address forgotten. Nightcap keeps the list from your last sync.' : 'Library address forgotten'); }
+    if (d.lib === 'undo') undoSync();
+    if (d.lib === 'apply' && SY.pending) { const next = SY.pending; SY.pending = null; commitLib(next, {}); updLibStatus(true); }
+    if (d.lib === 'discard') { SY.pending = null; updLibStatus(true); }
+    if (d.lib === 'file') { const f = $('#lib-file'); if (f) f.click(); }
+    if (d.lib === 'paste') { const ta = $('#lib-paste'); const text = ta ? ta.value : ''; if (ta) ta.value = ''; if (!text.trim()) toast('Paste the listing first'); else syncNow({ text, via: 'paste' }); }
+    return;
+  }
   if (d.tmdb === 'again') { startMatching(true); return; }
   if (d.tmdb === 'remove') { removeTmdb(); return; }
   if (d.art) { openArtPicker(d.art); return; }
@@ -1629,6 +2145,7 @@ document.addEventListener('click', e => {
   if (d.artKind !== undefined) { if (AP.kind !== d.artKind) { AP.kind = d.artKind; runArtSearch(); } return; }
 });
 document.addEventListener('submit', e => {
+  if (e.target.closest('[data-form="lib"]')) { e.preventDefault(); const i = $('#lib-in'); const v = i ? i.value : ''; if (i) i.value = ''; saveLibSource(v); return; }
   if (e.target.closest('[data-form="tmdb"]')) { e.preventDefault(); const i = $('#tmdb-in'); saveTmdbKey(i ? i.value : ''); return; }
   if (e.target.closest('[data-form="art"]')) { e.preventDefault(); const i = $('#art-q'); AP.q = (i && i.value.trim()) || (AP.t && AP.t.t) || ''; runArtSearch(); return; }
   const f = e.target.closest('[data-form="key"]'); if (!f) return;
@@ -1643,6 +2160,12 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.name === 'player') { S.player = el.value; persist(); return; }
   if (el.matches('[data-remember]')) { S.remember = el.checked; persist(); return; }
+  if (el.matches('[data-autosync]')) { S.autosync = el.checked; persist(); return; }
+  if (el.id === 'lib-file') {
+    const f = el.files && el.files[0]; el.value = '';
+    if (f) f.text().then(text => syncNow({ text, via: 'file' }), () => { SY.err = 'read'; updLibStatus(true); });
+    return;
+  }
   if (el.matches('[data-skip]')) { PK.skip = el.checked; updatePickCount(); return; }
   if (el.matches('[data-sort]')) { B.sort = el.value; renderBrowse(false); }
 });
@@ -1667,7 +2190,8 @@ async function boot() {
   buildStyles();
   renderHome(false);
   document.body.classList.remove('booting');
-  startMatching(false);
+  if (S.libsrc && S.autosync) syncNow({ auto: true, quietSame: true }).finally(refreshArtwork);
+  else refreshArtwork();
 }
 boot();
 })();
